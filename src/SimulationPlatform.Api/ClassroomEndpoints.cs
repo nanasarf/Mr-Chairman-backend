@@ -17,6 +17,7 @@ public static class ClassroomEndpoints
 {
     public static IEndpointRouteBuilder MapClassroomWorkflow(this IEndpointRouteBuilder endpoints)
     {
+        var legacy = endpoints.ServiceProvider.GetRequiredService<IConfiguration>().GetValue<bool>("LegacyGameplay:Enabled");
         var api = endpoints.MapGroup("/api/v1");
         api.MapGet("/classrooms", async (ClaimsPrincipal user, PlatformDbContext db, int? page, int? pageSize, CancellationToken ct) =>
         {
@@ -75,6 +76,8 @@ public static class ClassroomEndpoints
         api.MapGet("/classrooms/{classroomId:guid}/join-requests", async (Guid classroomId, ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct) => { var owner=UserId(user); var ok=await db.Classrooms.Join(db.Courses,r=>r.CourseId,c=>c.Id,(r,c)=>new{r,c}).AnyAsync(x=>x.r.Id==classroomId&&x.c.OwnerUserId==owner,ct); if(!ok)return Results.NotFound(); return Results.Ok(await db.ClassroomJoinRequests.AsNoTracking().Where(x=>x.ClassroomId==classroomId&&x.Status=="Pending").OrderBy(x=>x.RequestedAt).ToListAsync(ct)); }).RequireAuthorization(PlatformPolicies.Instructor);
         api.MapPost("/classrooms/{classroomId:guid}/join-requests/{requestId:guid}/approve", async (Guid classroomId, Guid requestId, ClaimsPrincipal user, PlatformDbContext db, IClock clock, HttpContext http, CancellationToken ct) => { await using var fence = await ClassroomCommandLease.AcquireAsync(db, classroomId, false, ct); var owner=UserId(user); var owns=await db.Classrooms.Join(db.Courses,r=>r.CourseId,c=>c.Id,(r,c)=>new{r,c}).AnyAsync(x=>x.r.Id==classroomId&&x.c.OwnerUserId==owner,ct); if(!owns)return Results.NotFound(); await using var tx=await db.Database.BeginTransactionAsync(ct); var req=await db.ClassroomJoinRequests.SingleOrDefaultAsync(x=>x.Id==requestId&&x.ClassroomId==classroomId,ct)??throw new DomainException("classroom.join_request_not_found","Join request was not found."); if(req.Status!="Pending")return Results.Ok(new{requestId=req.Id,status=req.Status}); req.Status="Approved";req.Version++;req.ReviewedBy=owner;req.ReviewedAt=clock.UtcNow; if(!await db.Enrollments.AnyAsync(x=>x.ClassroomId==classroomId&&x.UserId==req.StudentUserId,ct))db.Enrollments.Add(new EnrollmentRow{Id=Guid.NewGuid(),ClassroomId=classroomId,UserId=req.StudentUserId,EnrolledAt=clock.UtcNow}); db.AuditRecords.Add(AuditFactory.Create(owner,"ClassroomJoinApproved","ClassroomJoinRequest",req.Id.ToString(),http.TraceIdentifier,clock.UtcNow)); await db.SaveChangesAsync(ct); await tx.CommitAsync(ct); return Results.Ok(new{requestId=req.Id,status=req.Status}); }).RequireAuthorization(PlatformPolicies.Instructor);
         api.MapPost("/classrooms/{classroomId:guid}/join-requests/{requestId:guid}/reject", async (Guid classroomId, Guid requestId, ClaimsPrincipal user, PlatformDbContext db, IClock clock, HttpContext http, CancellationToken ct) => { await using var fence = await ClassroomCommandLease.AcquireAsync(db, classroomId, false, ct); var owner=UserId(user); var req=await db.ClassroomJoinRequests.Join(db.Classrooms,r=>r.ClassroomId,c=>c.Id,(r,c)=>new{r,c}).Join(db.Courses,x=>x.c.CourseId,c=>c.Id,(x,c)=>new{x.r,c}).SingleOrDefaultAsync(x=>x.r.Id==requestId&&x.r.ClassroomId==classroomId&&x.c.OwnerUserId==owner,ct); if(req is null)return Results.NotFound(); if(req.r.Status=="Pending"){req.r.Status="Rejected";req.r.Version++;req.r.ReviewedBy=owner;req.r.ReviewedAt=clock.UtcNow;db.AuditRecords.Add(AuditFactory.Create(owner,"ClassroomJoinRejected","ClassroomJoinRequest",requestId.ToString(),http.TraceIdentifier,clock.UtcNow));await db.SaveChangesAsync(ct);} return Results.Ok(new{requestId,status=req.r.Status}); }).RequireAuthorization(PlatformPolicies.Instructor);
+        if (legacy)
+        {
         api.MapGet("/sessions", async (ClaimsPrincipal user, PlatformDbContext db, int? page, int? pageSize, Guid? classroomId, string? status, string? modelIdentifier, CancellationToken ct) =>
         {
             var owner=UserId(user); var p=Math.Max(1,page??1); var size=Math.Clamp(pageSize??25,1,100);
@@ -240,6 +243,7 @@ public static class ClassroomEndpoints
             await workflow.RemoveParticipantAsync(UserId(user), sessionId, participantId, request.Reason, http.TraceIdentifier, ct);
             return Results.NoContent();
         }).RequireAuthorization(PlatformPolicies.Instructor);
+        }
         api.MapPost("/courses", async (NamedCourseRequest request, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
             Results.Created("/api/v1/courses", new { id = await workflow.CreateCourseAsync(UserId(user), request.Code, request.Name, ct) }))
             .RequireAuthorization(PlatformPolicies.Instructor);
@@ -249,6 +253,8 @@ public static class ClassroomEndpoints
         api.MapPost("/classrooms/{classroomId:guid}/enrollments", async (Guid classroomId, UserRequest request, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
         { await workflow.EnrollAsync(UserId(user), classroomId, request.UserId, ct); return Results.NoContent(); })
             .RequireAuthorization(PlatformPolicies.Instructor);
+        if (legacy)
+        {
         api.MapPost("/simulation-definitions", async (NameRequest request, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
             Results.Created("/api/v1/simulation-definitions", new { id = await workflow.CreateDefinitionAsync(UserId(user), request.Name, ct) }))
             .RequireAuthorization(PlatformPolicies.Instructor);
@@ -288,12 +294,15 @@ public static class ClassroomEndpoints
         { await workflow.AdvancePhaseAsync(UserId(user), sessionId, request.TargetPhase, ct); return Results.NoContent(); }).RequireAuthorization(PlatformPolicies.Instructor);
         api.MapGet("/sessions/{sessionId:guid}/workflow", async (Guid sessionId, string? view, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
             Results.Ok(await workflow.GetWorkflowAsync(UserId(user), InstructorView(user, view), sessionId, ct))).RequireAuthorization();
+        }
         api.MapGet("/classrooms/{classroomId:guid}/closure-impact", async (Guid classroomId, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
             Results.Ok(await workflow.PreviewClosureAsync(UserId(user), classroomId, ct))).RequireAuthorization(PlatformPolicies.Instructor);
         api.MapGet("/classrooms/{classroomId:guid}/closure", async (Guid classroomId, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
             Results.Ok(await workflow.GetClosureAsync(UserId(user), classroomId, ct))).RequireAuthorization(PlatformPolicies.Instructor);
         api.MapPost("/classrooms/{classroomId:guid}/closure", async (Guid classroomId, CloseClassroomRequest request, ClaimsPrincipal user, HttpContext http, IClassroomWorkflow workflow, CancellationToken ct) =>
             Results.Ok(await workflow.CloseClassroomAsync(UserId(user), classroomId, request, http.Request.Headers["Idempotency-Key"].ToString(), http.TraceIdentifier, ct))).RequireAuthorization(PlatformPolicies.Instructor);
+        if (legacy)
+        {
         api.MapGet("/sessions/{sessionId:guid}/state", async (Guid sessionId, string? view, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
             Results.Ok(await workflow.RecoverAsync(UserId(user), InstructorView(user, view), sessionId, ct))).RequireAuthorization();
         api.MapGet("/sessions/{sessionId:guid}/history", async (Guid sessionId, string? view, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
@@ -302,8 +311,11 @@ public static class ClassroomEndpoints
         { await workflow.SetSessionOpenAsync(UserId(user), sessionId, true, ct); return Results.NoContent(); }).RequireAuthorization(PlatformPolicies.Instructor);
         api.MapPost("/sessions/{sessionId:guid}/close", async (Guid sessionId, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
         { await workflow.SetSessionOpenAsync(UserId(user), sessionId, false, ct); return Results.NoContent(); }).RequireAuthorization(PlatformPolicies.Instructor);
+        }
         api.MapDelete("/classrooms/{classroomId:guid}", async (Guid classroomId, ClaimsPrincipal user, IClassroomWorkflow workflow, HttpContext http, CancellationToken ct) =>
         { await workflow.DeleteClassroomAsync(UserId(user), classroomId, http.TraceIdentifier, ct); return Results.NoContent(); }).RequireAuthorization(PlatformPolicies.Instructor);
+        if (legacy)
+        {
         api.MapGet("/classrooms/{classroomId:guid}/sessions", async (Guid classroomId, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
             Results.Ok(await workflow.ListClassroomSessionsForMemberAsync(UserId(user), classroomId, ct))).RequireAuthorization(PlatformPolicies.Student);
         api.MapGet("/sessions/{sessionId:guid}/lobby", async (Guid sessionId, ClaimsPrincipal user, IClassroomWorkflow workflow, CancellationToken ct) =>
@@ -316,6 +328,7 @@ public static class ClassroomEndpoints
             Results.Ok(await workflow.SelectRoleAsync(UserId(user), sessionId, request.RoleCode, ct))).RequireAuthorization(PlatformPolicies.Student);
         api.MapPost("/session-join-requests", RejectLegacySessionJoin).RequireAuthorization(PlatformPolicies.Student);
         api.MapPost("/session-joins", RejectLegacySessionJoin).RequireAuthorization(PlatformPolicies.Student);
+        }
         return endpoints;
     }
 

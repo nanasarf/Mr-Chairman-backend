@@ -143,7 +143,8 @@ builder.Services.AddSingleton(new WorldNavigationRegistration(
     SimulationPlatform.Simulations.Economics.CompetitiveMarket.World.CompetitiveMarketWorldProjector.DefaultBinding));
 builder.Services.AddSingleton<WorldPresenceDelivery>();
 builder.Services.AddSingleton<WorldPresenceLimiter>();
-builder.Services.AddHostedService<WorldPresenceCleanup>();
+if (builder.Configuration.GetValue<bool>("LegacyGameplay:Enabled"))
+    builder.Services.AddHostedService<WorldPresenceCleanup>();
 builder.Services.AddSignalR().AddHubOptions<WorldPresenceHub>(options =>
 {
     options.MaximumReceiveMessageSize = 2048;
@@ -378,6 +379,13 @@ app.MapGet("/api/v1/auth/me", async (ClaimsPrincipal principal, UserManager<Appl
     var platformRoles = (await users.GetRolesAsync(user)).Where(x => x is PlatformRoles.Student or PlatformRoles.Instructor or PlatformRoles.Administrator).Order().ToArray();
     return Results.Ok(new CurrentPlatformSession(user.Id, user.Email, platformRoles));
 }).RequireAuthorization();
+app.MapChairman();
+app.MapClassroomWorkflow();
+app.MapHub<SessionHub>("/hubs/sessions");
+
+// Keep historical data and older deployments recoverable without offering legacy gameplay.
+if (app.Configuration.GetValue<bool>("LegacyGameplay:Enabled"))
+{
 app.MapGet("/api/v1/models", (IEnumerable<ISimulationModel> models) => models.Select(x => x.Descriptor));
 app.MapPost("/api/v1/sessions/{sessionId:guid}/actions", async (Guid sessionId, SubmitActionRequest request,
     ClaimsPrincipal principal, HttpRequest httpRequest, PlatformDbContext db, SubmitActionHandler handler,
@@ -411,16 +419,15 @@ app.MapPost("/api/v1/sessions/{sessionId:guid}/rounds/current/execute", async (G
     if (!Guid.TryParse(subject, out var actorId)) return Results.Unauthorized();
     return Results.Ok(await handler.HandleAsync(new(sessionId, request.TeamId, actorId, request.ExecutionId, http.TraceIdentifier), ct));
 }).RequireAuthorization(PlatformPolicies.Instructor);
-app.MapHub<SessionHub>("/hubs/sessions");
 app.MapHub<WorldPresenceHub>("/hubs/world", options => options.CloseOnAuthenticationExpiration = true);
 app.MapWorldFoundation();
-app.MapClassroomWorkflow();
 app.MapMacroGameplay();
 app.MapCompetitiveMarket();
 app.MapScenarioDiscovery();
 app.MapAuthoring();
 app.MapScenarioProposals();
 app.MapAiScenarios();
+}
 app.Run();
 
 public sealed record SubmitActionRequest(Guid TeamId, Guid RoleAssignmentId, string ActionCode, JsonElement Payload,
