@@ -15,6 +15,8 @@ namespace SimulationPlatform.Api;
 
 public static class ClassroomEndpoints
 {
+    public sealed record RosterName(Guid Student, string Name);
+
     public static IEndpointRouteBuilder MapClassroomWorkflow(this IEndpointRouteBuilder endpoints)
     {
         var legacy = endpoints.ServiceProvider.GetRequiredService<IConfiguration>().GetValue<bool>("LegacyGameplay:Enabled");
@@ -51,7 +53,12 @@ public static class ClassroomEndpoints
             var enrollments = await db.Enrollments.AsNoTracking().Where(x => x.ClassroomId == classroomId).OrderBy(x => x.UserId).ToListAsync(ct);
             var ids = enrollments.Select(x => x.UserId).ToArray();
             var users = await identity.Users.AsNoTracking().Where(x => ids.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
-            var rows = enrollments.Select(e => new { participantUserId = e.UserId, email = users.TryGetValue(e.UserId, out var u) ? u.Email : null, userName = users.TryGetValue(e.UserId, out u) ? u.UserName : null, enrolledAt = e.EnrolledAt });
+            var rosterIds = enrollments.Select(e => e.UserId).ToArray();
+            var names = (await db.Database.SqlQuery<RosterName>($"""
+                SELECT student AS "Student", display_name AS "Name"
+                FROM chairman_names WHERE student = ANY({rosterIds})
+                """).ToListAsync(ct)).ToDictionary(n => n.Student, n => n.Name);
+            var rows = enrollments.Select(e => new { participantUserId = e.UserId, displayName = names.GetValueOrDefault(e.UserId), email = users.TryGetValue(e.UserId, out var u) ? u.Email : null, userName = users.TryGetValue(e.UserId, out u) ? u.UserName : null, enrolledAt = e.EnrolledAt });
             return Results.Ok(rows);
         }).RequireAuthorization(PlatformPolicies.Instructor);
         api.MapGet("/classrooms/{classroomId:guid}/join-code", async (Guid classroomId, ClaimsPrincipal user, PlatformDbContext db, HttpContext http, CancellationToken ct) =>
