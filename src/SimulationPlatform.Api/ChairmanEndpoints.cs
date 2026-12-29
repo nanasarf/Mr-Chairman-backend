@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Rules = SimulationPlatform.Simulations.Economics.CreditCrisis.Rules;
 using SimulationPlatform.Simulations.Economics;
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
@@ -8,23 +11,27 @@ namespace SimulationPlatform.Api;
 
 public static class ChairmanEndpoints
 {
-    public sealed record Assignment(bool Enabled, bool Finished = false, string? Instructions = null);
+    public sealed record Assignment(bool Enabled, bool Finished = false, string? Instructions = null, Rules? Rules = null);
     public sealed record Profile(string DisplayName);
-    public sealed record Settings(bool Enabled, bool Finished, string Instructions);
+    public sealed record Settings(bool Enabled, bool Finished, string Instructions,
+        [property: JsonIgnore] string RulesJson)
+    {
+        public Rules Rules => JsonSerializer.Deserialize<Rules>(RulesJson) ?? new();
+    }
 
     private static async Task<Settings?> ReadSettings(PlatformDbContext db, Guid id, CancellationToken ct) =>
         (await db.Database.SqlQuery<Settings>($"""
-            SELECT enabled AS "Enabled", finished AS "Finished", instructions AS "Instructions"
+            SELECT enabled AS "Enabled", finished AS "Finished", instructions AS "Instructions", rules::text AS "RulesJson"
             FROM chairman_2007 WHERE room = {id}
             """).ToListAsync(ct)).SingleOrDefault();
 
     private static CreditCrisis.Ballot ToBallot(Vote vote) =>
         new(vote.Meeting, vote.Move, vote.Forecast, vote.Concern);
 
-    private static Replay<CreditCrisis.Rates> ReplayVotes(IEnumerable<Vote> votes) =>
-        CreditCrisis.Scenario.Play(votes.OrderBy(v => v.Meeting).Select(ToBallot));
+    private static Replay<CreditCrisis.Rates> ReplayVotes(IEnumerable<Vote> votes, Rules rules) =>
+        rules.Build().Play(votes.OrderBy(v => v.Meeting).Select(ToBallot));
 
-    public sealed record Choice(int Meeting, int? Move, int? Forecast, int? Concern);
+    public sealed record Choice(int Meeting, int? Move, int? Forecast, int? Concern, Rules? Rules = null);
     public sealed record Vote(Guid Student, int Meeting, int Move, int Forecast, int? Concern);
 
     private static Guid Actor(ClaimsPrincipal user) =>
@@ -87,11 +94,13 @@ public static class ChairmanEndpoints
         group.MapGet("/{id:guid}/results", async (Guid id, ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct) =>
         {
             if (!await Owns(db, id, Actor(user), ct)) return Results.NotFound();
+            await using var snapshot = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
             var settings = await ReadSettings(db, id, ct);
+            var rules = settings?.Rules ?? new Rules();
             var votes = await Votes(db, id, null, ct);
-            var scores = votes.GroupBy(v => v.Student).Where(g => g.Count() == CreditCrisis.Scenario.Count)
-                .ToDictionary(g => g.Key, g => ReplayVotes(g).Score);
-            return Results.Ok(new { assigned = settings != null, enabled = settings?.Enabled ?? false,
+            var scores = votes.GroupBy(v => v.Student).Where(g => g.Count() == rules.Last - rules.First + 1)
+                .ToDictionary(g => g.Key, g => ReplayVotes(g, rules).Score);
+            return Results.Ok(new { rules, assigned = settings != null, enabled = settings?.Enabled ?? false,
                 finished = settings?.Finished ?? false, instructions = settings?.Instructions ?? "", votes, scores });
         }).RequireAuthorization(PlatformPolicies.Instructor);
 
@@ -101,37 +110,47 @@ public static class ChairmanEndpoints
             if ((assignment.Finished && assignment.Enabled) || assignment.Instructions?.Length > 240)
                 return Results.BadRequest();
             var note = assignment.Instructions?.Trim();
-            int changed;
-            if (assignment.Finished)
-            {
-                changed = await db.Database.ExecuteSqlInterpolatedAsync($"""
-                    UPDATE chairman_2007 SET enabled = false, finished = true
-                    WHERE room = {id} AND NOT finished
+            if (assignment.Rules is { } requested && !requested.Valid()) return Results.BadRequest();
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            if (!assignment.Finished)
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO chairman_2007 (room, enabled) VALUES ({id}, false)
+                    ON CONFLICT (room) DO NOTHING
                     """, ct);
-            }
-            else
+            // Use the same row lock as Submit. Check for ballots after acquiring it.
+            await db.Database.SqlQuery<bool>($"SELECT enabled FROM chairman_2007 WHERE room = {id} FOR UPDATE").ToListAsync(ct);
+            var current = await ReadSettings(db, id, ct);
+            if (current is null || current.Finished) return Results.Conflict();
+            var rules = assignment.Rules ?? current.Rules;
+            if (rules != current.Rules)
             {
-                changed = await db.Database.ExecuteSqlInterpolatedAsync($"""
-                    INSERT INTO chairman_2007 (room, enabled, instructions)
-                    VALUES ({id}, {assignment.Enabled}, COALESCE(CAST({note} AS text), ''))
-                    ON CONFLICT (room) DO UPDATE SET enabled = EXCLUDED.enabled,
-                        instructions = COALESCE(CAST({note} AS text), chairman_2007.instructions)
-                    WHERE NOT chairman_2007.finished
-                    """, ct);
+                var locked = await db.Database.SqlQuery<bool>($"""
+                    SELECT EXISTS(SELECT 1 FROM chairman_votes WHERE room = {id})
+                    """).ToListAsync(ct);
+                if (locked.Single()) return Results.Conflict();
             }
-            if (changed == 0) return Results.Conflict();
-            return Results.Ok(await ReadSettings(db, id, ct));
+            var json = JsonSerializer.Serialize(rules);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE chairman_2007 SET enabled = {assignment.Enabled}, finished = {assignment.Finished},
+                    instructions = {note ?? current.Instructions}, rules = CAST({json} AS jsonb)
+                WHERE room = {id}
+                """, ct);
+            var saved = await ReadSettings(db, id, ct);
+            await tx.CommitAsync(ct);
+            return Results.Ok(saved);
         }).RequireAuthorization(PlatformPolicies.Instructor);
 
         group.MapGet("/{id:guid}/mine", async (Guid id, ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct) =>
         {
             var me = Actor(user);
             if (!await Member(db, id, me, ct)) return Results.NotFound();
+            await using var snapshot = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
             var settings = await ReadSettings(db, id, ct);
+            var rules = settings?.Rules ?? new Rules();
             var votes = await Votes(db, id, me, ct);
-            return Results.Ok(new { assigned = settings != null, enabled = settings?.Enabled ?? false,
+            return Results.Ok(new { rules, assigned = settings != null, enabled = settings?.Enabled ?? false,
                 finished = settings?.Finished ?? false, instructions = settings?.Instructions ?? "",
-                votes, score = ReplayVotes(votes).Score });
+                votes, score = ReplayVotes(votes, rules).Score });
         }).RequireAuthorization(PlatformPolicies.Student);
 
         group.MapPost("/{id:guid}/votes", Submit).RequireAuthorization(PlatformPolicies.Student);
@@ -139,8 +158,7 @@ public static class ChairmanEndpoints
 
     private static async Task<IResult> Submit(Guid id, Choice choice, ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct)
     {
-        if (choice.Move is not int move || choice.Forecast is not int forecast ||
-            !CreditCrisis.IsValid(choice.Meeting, move, forecast, choice.Concern))
+        if (choice.Move is not int move || choice.Forecast is not int forecast)
             return Results.BadRequest();
 
         var me = Actor(user);
@@ -149,10 +167,13 @@ public static class ChairmanEndpoints
         // Serialize assignment closure and submissions. A repeated identical request is safe.
         var enabled = await db.Database.SqlQuery<bool>($"SELECT enabled FROM chairman_2007 WHERE room = {id} FOR UPDATE").ToListAsync(ct);
         if (!enabled.SingleOrDefault()) return Results.Forbid();
+        var rules = (await ReadSettings(db, id, ct))!.Rules;
+        if ((choice.Rules ?? new Rules()) != rules) return Results.Conflict();
         var previous = await Votes(db, id, me, ct);
         var entry = new Vote(me, choice.Meeting, move, forecast, choice.Concern);
+        if (!rules.Accepts(ToBallot(entry))) return Results.BadRequest();
         if (previous.Contains(entry)) return Results.Ok(entry);
-        if (!CreditCrisis.CanAppend(ReplayVotes(previous), ToBallot(entry)))
+        if (!rules.CanAppend(ReplayVotes(previous, rules), ToBallot(entry)))
             return Results.Conflict();
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO chairman_votes (room, student, meeting, move, forecast, concern)
