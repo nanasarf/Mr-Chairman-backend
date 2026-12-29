@@ -44,10 +44,15 @@ public sealed class DecisionScenario<TRound, TChoice, TState>
 
 public static class CreditCrisis
 {
-    public sealed record Ballot(int Meeting, int Move, int Forecast, int? Concern);
+    public sealed record Ballot(int Meeting, int Move, int Forecast, int? Concern, bool? Purchases = null);
     public sealed record Meeting(int Number, int Margin);
     // Twice the quote in basis points preserves half-point changes exactly.
     public sealed record Rates(int Target, int TwiceLoan, int? Concern);
+
+    // Selected FOMC dates in chronological order. Use the upper bound from
+    // December 2008 onward. Margins are classroom assumptions, in basis points.
+    private static readonly int[] Targets = [475,450,425,350,300,225,200,200,150,100,25,25,25,25];
+    private static readonly int[] Margins = [225,225,250,300,325,425,400,500,575,600,575,525,450,375];
 
     // First, Last and ShockMeeting use calendar positions. Ballots use positions
     // within the assigned window, starting at 1. A shock lasts one meeting.
@@ -55,22 +60,23 @@ public static class CreditCrisis
         int ShockMeeting = 0, int ShockBp = 0)
     {
         public bool Valid() =>
-            First >= 1 && Last <= 3 && First <= Last && Policy is 15 or 14 or 7 or 6 or 12 &&
+            First >= 1 && Last <= Targets.Length && First <= Last && Policy is 31 or 15 or 14 or 7 or 6 or 12 &&
             (ShockBp == 0 ? ShockMeeting == 0 :
                 ShockBp is -50 or -25 or 25 or 50 && ShockMeeting >= First && ShockMeeting <= Last);
 
         public bool Allows(int move) => (Policy & (move switch
         {
-            -50 => 1, -25 => 2, 0 => 4, 25 => 8, _ => 0
+            -75 => 16, -50 => 1, -25 => 2, 0 => 4, 25 => 8, _ => 0
         })) != 0;
 
         public bool Accepts(Ballot ballot) =>
             ballot.Meeting >= 1 && ballot.Meeting <= Last-First+1 &&
+            (First + ballot.Meeting - 1 >= 12) == ballot.Purchases.HasValue &&
             Allows(ballot.Move) && ballot.Forecast is 0 or 1 or 2 &&
             (First == 1 && ballot.Meeting > 1 ? ballot.Concern is 0 or 1 or 2 : ballot.Concern is null);
 
         public bool CanAppend(Replay<Rates> prior, Ballot ballot) =>
-            ballot.Meeting == prior.Completed + 1 && Accepts(ballot) &&
+            ballot.Meeting == prior.Completed + 1 && Accepts(ballot) && prior.State.Target + ballot.Move >= 25 &&
             (prior.State.Concern is null || prior.State.Concern == ballot.Concern);
 
         public DecisionScenario<Meeting, Ballot, Rates> Build()
@@ -78,15 +84,15 @@ public static class CreditCrisis
             if (!Valid()) throw new ArgumentException("Invalid assignment rules.");
             // Later starts use the historical policy path through the preceding
             // meeting. Quotes are twice the simulated loan rate in basis points.
-            var opening = First switch
+            var opening = new Rates(525,1450,null);
+            for (var i=0; i<First-1; i++)
             {
-                1 => new Rates(525,1450,null),
-                2 => new Rates(475,1450,null),
-                _ => new Rates(450,1375,null)
-            };
+                var margin = Margins[i] - (i >= 11 ? 25 : 0);
+                opening = new Rates(Targets[i], opening.Target + Targets[i] + 2*margin, null);
+            }
             var rounds = Enumerable.Range(First,Last-First+1).Select(n =>
-                new Meeting(n-First+1, (n == 3 ? 250 : 225) + (n == ShockMeeting ? ShockBp : 0)));
-            return new("2007",1,rounds,opening,Advance);
+                new Meeting(n-First+1, Margins[n-1] + (n == ShockMeeting ? ShockBp : 0)));
+            return new("2007",Last > 3 || Policy == 31 ? 2 : 1,rounds,opening,Advance);
         }
 
         private (Rates,int) Advance(Rates previous, Meeting round, Ballot ballot)
@@ -94,7 +100,7 @@ public static class CreditCrisis
             if (!CanAppend(new Replay<Rates>(previous,round.Number-1,null),ballot))
                 throw new ArgumentException("Invalid ballot sequence.", nameof(ballot));
             var target = previous.Target + ballot.Move;
-            var twiceLoan = previous.Target + target + 2 * round.Margin;
+            var twiceLoan = previous.Target + target + 2 * (round.Margin - (ballot.Purchases == true ? 25 : 0));
             var correct = Math.Sign(twiceLoan - previous.TwiceLoan) + 1 == ballot.Forecast;
             return (new Rates(target,twiceLoan,ballot.Concern), correct ? 1 : 0);
         }
