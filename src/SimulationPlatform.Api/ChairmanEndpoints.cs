@@ -117,6 +117,112 @@ public static class ChairmanEndpoints
         return Results.Ok(history);
     }
 
+    // Only inputs are retained. Never accept a client score, name, or rendered feedback.
+    public sealed record Priority(int Goal, int? Risk);
+    public sealed record Prediction(int[]? Answers);
+    public sealed record Attempt(int From, bool Stress, CreditCrisis.Ballot[] Votes,
+        Dictionary<int,Priority> Reasons, Dictionary<int,Prediction> Pulses,
+        int LearningSeed, int[] Answers, int? Focus);
+    public sealed record Workbook(Attempt Original, Attempt[] Replays);
+    public sealed record PracticeSave(int Revision, int Meetings, Workbook Work);
+    public sealed record PracticeRow(Guid Student, int Revision, string Payload)
+    {
+        public Workbook Read() => JsonSerializer.Deserialize<Workbook>(Payload)!;
+    }
+
+    private static Task<List<PracticeRow>> PracticeRows(PlatformDbContext db, Guid room, Guid? student, CancellationToken ct) =>
+        db.Database.SqlQuery<PracticeRow>($"""
+            SELECT student AS "Student", revision AS "Revision", work::text AS "Payload"
+            FROM chairman_practice WHERE room = {room}
+            AND (CAST({student} AS uuid) IS NULL OR student = {student})
+            """).ToListAsync(ct);
+
+    private static bool ValidWork(Workbook work, int count, Rules rules, Dictionary<int,int> live)
+    {
+        if (work is not { Original: { From: 0, Stress: false, Votes.Length: 0, Focus: null },
+            Replays.Length: <= 10 }) return false;
+        var length = rules.Last - rules.First + 1;
+        if (work.Replays.Length > 0 && count != length) return false;
+        var model = rules.Build(live);
+        for (var i = -1; i < work.Replays.Length; i++)
+        {
+            var run = i < 0 ? work.Original : work.Replays[i];
+            if (run is not { Votes: not null, Answers.Length: <= 4, Reasons: not null, Pulses: not null }
+                || run.From < 0 || run.From >= length || run.LearningSeed is < 0 or > 80
+                || run.Focus is < 0 or > 4 || run.Answers.Any(x => x is < 0 or > 2)) return false;
+            var limit = i < 0 ? count : run.Votes.Length;
+            if (limit <= run.From || limit > length || (limit < length &&
+                (run.Answers.Length > 0 || i < work.Replays.Length - 1))) return false;
+            if (run.Reasons.Any(e => e.Key < run.From || e.Key >= limit || e.Value is null ||
+                e.Value.Goal is < 0 or > 3 || e.Value.Risk is < 0 or > 3 || e.Value.Goal == e.Value.Risk)) return false;
+            if (run.Pulses.Any(e => e.Key < run.From || e.Key >= limit || e.Value is null ||
+                (e.Value.Answers is { } a && (a.Length != 3 || a.Any(x => x is < 0 or > 2))))) return false;
+            if (run.Votes.Any(v => v is null)) return false;
+            try { model.Play(run.Votes); }
+            catch (ArgumentException) { return false; }
+        }
+        return true;
+    }
+
+    private static async Task<IResult> SavePractice(Guid id, PracticeSave request, ClaimsPrincipal user,
+        PlatformDbContext db, CancellationToken ct)
+    {
+        var me = Actor(user);
+        if (request.Revision < 0 || request.Meetings is < 1 or > 14) return Results.BadRequest();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (!await Member(db, id, me, ct)) return Results.NotFound();
+        var enabled = await db.Database.SqlQuery<bool>($"SELECT enabled FROM chairman_2007 WHERE room = {id} FOR UPDATE").ToListAsync(ct);
+        if (!enabled.SingleOrDefault()) return Results.Forbid();
+        var settings = (await ReadSettings(db, id, ct))!;
+        if ((await Votes(db, id, me, ct)).Count < request.Meetings) return Results.Conflict();
+        if (!ValidWork(request.Work, request.Meetings, settings.Rules, settings.Live)) return Results.BadRequest();
+        var json = JsonSerializer.Serialize(request.Work);
+        var saved = (await PracticeRows(db, id, me, ct)).SingleOrDefault();
+        var current = saved?.Revision ?? 0;
+        if (current != request.Revision)
+        {
+            // A lost acknowledgement may be retried, but stale tabs cannot replace newer work.
+            if (current == request.Revision + 1 && saved != null &&
+                System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(saved.Payload),
+                    System.Text.Json.Nodes.JsonNode.Parse(json))) return Results.Ok(new { revision = current });
+            return Results.Conflict();
+        }
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO chairman_practice (room, student, revision, work)
+            VALUES ({id}, {me}, {current + 1}, CAST({json} AS jsonb))
+            ON CONFLICT (room,student) DO UPDATE SET revision=EXCLUDED.revision, work=EXCLUDED.work
+            """, ct);
+        await tx.CommitAsync(ct);
+        return Results.Ok(new { revision = current + 1 });
+    }
+
+    // Practice diagnostics are kept out of ReplayVotes and official rankings.
+    private static object Summary(Workbook work, Vote[] votes, Rules rules)
+    {
+        var run = work.Original;
+        var hits = new int[3];
+        int answered = 0;
+        bool bought = rules.First > 12;
+        for (var n = 0; n < votes.Length; n++)
+        {
+            var vote = votes[n];
+            bool buys = vote.Purchases == true;
+            var direction = Math.Sign((buys ? 25 : 0) - (bought ? 25 : 0) - vote.Move);
+            bought = buys;
+            if (run.Pulses.GetValueOrDefault(n)?.Answers is not { } pick) continue;
+            answered++;
+            // Odd meetings ask about one quarter. Prices and hiring lag output.
+            var lag = n % 2 == 0 ? 0 : direction;
+            if (pick[0] == 1 + direction) hits[0]++;
+            if (pick[1] == 1 + lag) hits[1]++;
+            if (pick[2] == 1 - lag) hits[2]++;
+        }
+        var checks = run.Answers.Select((answer,i) => answer == run.LearningSeed / (int)Math.Pow(3,i) % 3).ToArray();
+        var completed = work.Replays.Where(r => r.Votes.Length == rules.Last - rules.First + 1).ToArray();
+        return new { hits, answered, checks, run.Reasons, replays = completed.Length,
+            stress = completed.Count(r => r.Stress), guided = completed.Count(r => r.Focus.HasValue) };
+    }
+
     public static void MapChairman(this WebApplication app)
     {
         app.MapGet("/api/v1/chairman/progress", LearningHistory).RequireAuthorization(PlatformPolicies.Student);
@@ -142,6 +248,9 @@ public static class ChairmanEndpoints
         }).RequireAuthorization(PlatformPolicies.Student);
 
         var group = app.MapGroup("/api/v1/chairman/" + CreditCrisis.Scenario.Id).RequireAuthorization();
+        group.MapPut("/{id:guid}/practice", SavePractice)
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(65536))
+            .RequireAuthorization(PlatformPolicies.Student);
         group.MapGet("/teaching", async (ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct) =>
         {
             var me = Actor(user);
@@ -165,10 +274,13 @@ public static class ChairmanEndpoints
             var live = settings?.Live ?? new Dictionary<int,int>();
             var macroShocks = settings?.MacroShocks ?? new Dictionary<int,MacroShock>();
             var votes = await Votes(db, id, null, ct);
+            var ballots = votes.ToLookup(v => v.Student);
+            var practice = (await PracticeRows(db, id, null, ct)).Where(p => ballots.Contains(p.Student))
+                .ToDictionary(p => p.Student, p => Summary(p.Read(), ballots[p.Student].ToArray(), rules));
             var scores = votes.GroupBy(v => v.Student).Where(g => g.Count() == rules.Last - rules.First + 1)
                 .ToDictionary(g => g.Key, g => ReplayVotes(g, rules, live).Score);
             return Results.Ok(new { rules, assigned = settings != null, enabled = settings?.Enabled ?? false,
-                finished = settings?.Finished ?? false, instructions = settings?.Instructions ?? "", votes, scores, live, macroShocks });
+                finished = settings?.Finished ?? false, instructions = settings?.Instructions ?? "", votes, scores, live, macroShocks, practice });
         }).RequireAuthorization(PlatformPolicies.Instructor);
 
         group.MapPut("/{id:guid}/assignment", async (Guid id, Assignment assignment, ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct) =>
@@ -218,10 +330,12 @@ public static class ChairmanEndpoints
             var live = settings?.Live ?? new Dictionary<int,int>();
             var macroShocks = settings?.MacroShocks ?? new Dictionary<int,MacroShock>();
             var votes = await Votes(db, id, me, ct);
+            var savedWork = (await PracticeRows(db, id, me, ct)).SingleOrDefault();
             return Results.Ok(new { rules, assigned = settings != null, enabled = settings?.Enabled ?? false,
                 finished = settings?.Finished ?? false, instructions = settings?.Instructions ?? "",
                 macroShocks = macroShocks.Where(e => e.Key <= votes.Count + 1).ToDictionary(e => e.Key, e => e.Value),
                 live = live.Where(e => e.Key <= votes.Count + 1).ToDictionary(e => e.Key, e => e.Value),
+                practiceRevision = savedWork?.Revision ?? 0, workbook = savedWork?.Read(),
                 votes, score = ReplayVotes(votes, rules, live).Score });
         }).RequireAuthorization(PlatformPolicies.Student);
 
