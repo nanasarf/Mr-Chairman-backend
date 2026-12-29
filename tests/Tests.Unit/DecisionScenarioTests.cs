@@ -6,6 +6,23 @@ namespace Tests.Unit;
 public class DecisionScenarioTests
 {
     [Fact]
+    public void LiveMarginsLockAtTheClassFrontierAndExpireAfterOneMeeting()
+    {
+        var rules = new CreditCrisis.Rules(8, 10, 15, 10, 25);
+        Assert.False(rules.CanShock(1, 25, 1));
+        Assert.True(rules.CanShock(2, -50, 1));
+        Assert.False(rules.CanShock(2, 45, 1));
+        Assert.False(rules.CanShock(3, 25, 1));
+        Assert.False(rules.CanShock(4, 25, 1));
+        var live = rules.Build(new Dictionary<int,int> { [2] = -50 });
+        CreditCrisis.Ballot[] votes = [new(1,0,2,null),new(2,0,2,null),new(3,0,2,null)];
+        Assert.Equal(rules.Build().Play(votes.Take(1)), live.Play(votes.Take(1)));
+        Assert.Equal(rules.Build().Play(votes.Take(2)).State.TwiceLoan - 100, live.Play(votes.Take(2)).State.TwiceLoan);
+        Assert.Equal(rules.Build().Play(votes).State, live.Play(votes).State);
+        Assert.Throws<ArgumentException>(() => rules.Build(new Dictionary<int,int> { [3] = 25 }));
+    }
+
+    [Fact]
     public void EveryPolicyPathAndForecastRetainsTheOriginalScore()
     {
         int[] moves = [-50, -25, 0, 25];
