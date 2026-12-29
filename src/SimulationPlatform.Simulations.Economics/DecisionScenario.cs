@@ -79,9 +79,16 @@ public static class CreditCrisis
             ballot.Meeting == prior.Completed + 1 && Accepts(ballot) && prior.State.Target + ballot.Move >= 25 &&
             (prior.State.Concern is null || prior.State.Concern == ballot.Concern);
 
-        public DecisionScenario<Meeting, Ballot, Rates> Build()
+        public DecisionScenario<Meeting, Ballot, Rates> Build() => Build(new Dictionary<int,int>());
+
+        // Live events use ballot positions, relative to the assigned window.
+        public bool CanShock(int meeting, int bp, int completed) =>
+            meeting > completed && meeting >= 1 && meeting <= Last-First+1 &&
+            First+meeting-1 != ShockMeeting && bp is -50 or -25 or 25 or 50;
+
+        public DecisionScenario<Meeting, Ballot, Rates> Build(IReadOnlyDictionary<int,int> live)
         {
-            if (!Valid()) throw new ArgumentException("Invalid assignment rules.");
+            if (!Valid() || live.Any(e => !CanShock(e.Key, e.Value, 0))) throw new ArgumentException("Invalid assignment rules.");
             // Later starts use the historical policy path through the preceding
             // meeting. Quotes are twice the simulated loan rate in basis points.
             var opening = new Rates(525,1450,null);
@@ -91,7 +98,7 @@ public static class CreditCrisis
                 opening = new Rates(Targets[i], opening.Target + Targets[i] + 2*margin, null);
             }
             var rounds = Enumerable.Range(First,Last-First+1).Select(n =>
-                new Meeting(n-First+1, Margins[n-1] + (n == ShockMeeting ? ShockBp : 0)));
+                new Meeting(n-First+1, Margins[n-1] + (n == ShockMeeting ? ShockBp : live.GetValueOrDefault(n-First+1))));
             return new("2007",Last > 3 || Policy == 31 ? 2 : 1,rounds,opening,Advance);
         }
 
