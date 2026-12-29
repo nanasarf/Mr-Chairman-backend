@@ -49,26 +49,58 @@ public static class CreditCrisis
     // Twice the quote in basis points preserves half-point changes exactly.
     public sealed record Rates(int Target, int TwiceLoan, int? Concern);
 
-    public static readonly DecisionScenario<Meeting, Ballot, Rates> Scenario = new(
-        "2007", 1, [new(1, 225), new(2, 225), new(3, 250)], new Rates(525, 1450, null), Advance);
-
-    public static bool IsValid(int meeting, int? move, int? forecast, int? concern) =>
-        meeting >= 1 && meeting <= Scenario.Count &&
-        move is -50 or -25 or 0 or 25 && forecast is 0 or 1 or 2 &&
-        (meeting == 1 ? concern is null : concern is 0 or 1 or 2);
-
-    public static bool CanAppend(Replay<Rates> prior, Ballot ballot) =>
-        ballot.Meeting == prior.Completed + 1 &&
-        IsValid(ballot.Meeting, ballot.Move, ballot.Forecast, ballot.Concern) &&
-        (prior.State.Concern is null || prior.State.Concern == ballot.Concern);
-
-    private static (Rates, int) Advance(Rates previous, Meeting round, Ballot ballot)
+    // First, Last and ShockMeeting use calendar positions. Ballots use positions
+    // within the assigned window, starting at 1. A shock lasts one meeting.
+    public sealed record Rules(int First = 1, int Last = 3, int Policy = 15,
+        int ShockMeeting = 0, int ShockBp = 0)
     {
-        if (!CanAppend(new Replay<Rates>(previous, round.Number - 1, null), ballot))
-            throw new ArgumentException("Invalid ballot sequence.", nameof(ballot));
-        var target = previous.Target + ballot.Move;
-        var twiceLoan = previous.Target + target + 2 * round.Margin;
-        var correct = Math.Sign(twiceLoan - previous.TwiceLoan) + 1 == ballot.Forecast;
-        return (new Rates(target, twiceLoan, ballot.Concern), correct ? 1 : 0);
+        public bool Valid() =>
+            First >= 1 && Last <= 3 && First <= Last && Policy is 15 or 14 or 7 or 6 or 12 &&
+            (ShockBp == 0 ? ShockMeeting == 0 :
+                ShockBp is -50 or -25 or 25 or 50 && ShockMeeting >= First && ShockMeeting <= Last);
+
+        public bool Allows(int move) => (Policy & (move switch
+        {
+            -50 => 1, -25 => 2, 0 => 4, 25 => 8, _ => 0
+        })) != 0;
+
+        public bool Accepts(Ballot ballot) =>
+            ballot.Meeting >= 1 && ballot.Meeting <= Last-First+1 &&
+            Allows(ballot.Move) && ballot.Forecast is 0 or 1 or 2 &&
+            (First == 1 && ballot.Meeting > 1 ? ballot.Concern is 0 or 1 or 2 : ballot.Concern is null);
+
+        public bool CanAppend(Replay<Rates> prior, Ballot ballot) =>
+            ballot.Meeting == prior.Completed + 1 && Accepts(ballot) &&
+            (prior.State.Concern is null || prior.State.Concern == ballot.Concern);
+
+        public DecisionScenario<Meeting, Ballot, Rates> Build()
+        {
+            if (!Valid()) throw new ArgumentException("Invalid assignment rules.");
+            // Later starts use the historical policy path through the preceding
+            // meeting. Quotes are twice the simulated loan rate in basis points.
+            var opening = First switch
+            {
+                1 => new Rates(525,1450,null),
+                2 => new Rates(475,1450,null),
+                _ => new Rates(450,1375,null)
+            };
+            var rounds = Enumerable.Range(First,Last-First+1).Select(n =>
+                new Meeting(n-First+1, (n == 3 ? 250 : 225) + (n == ShockMeeting ? ShockBp : 0)));
+            return new("2007",1,rounds,opening,Advance);
+        }
+
+        private (Rates,int) Advance(Rates previous, Meeting round, Ballot ballot)
+        {
+            if (!CanAppend(new Replay<Rates>(previous,round.Number-1,null),ballot))
+                throw new ArgumentException("Invalid ballot sequence.", nameof(ballot));
+            var target = previous.Target + ballot.Move;
+            var twiceLoan = previous.Target + target + 2 * round.Margin;
+            var correct = Math.Sign(twiceLoan - previous.TwiceLoan) + 1 == ballot.Forecast;
+            return (new Rates(target,twiceLoan,ballot.Concern), correct ? 1 : 0);
+        }
     }
+
+    public static readonly DecisionScenario<Meeting, Ballot, Rates> Scenario = new Rules().Build();
+    public static bool IsValid(int meeting, int? move, int? forecast, int? concern) =>
+        move.HasValue && forecast.HasValue && new Rules().Accepts(new(meeting,move.Value,forecast.Value,concern));
 }
