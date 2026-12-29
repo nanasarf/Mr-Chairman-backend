@@ -64,8 +64,63 @@ public static class ChairmanEndpoints
             ORDER BY student, meeting
             """).ToListAsync(ct);
 
+    // Read only this student's official votes. The assignment and ballots must
+    // come from the same snapshot, including any live credit margin changes.
+    public sealed record LearningRow(Guid Room, bool Enabled, bool Finished, string RulesJson,
+        int? Meeting, int? Move, int? Forecast, int? Concern, bool? Purchases);
+    public sealed record ForecastResult(int Predicted, int Outcome);
+    public sealed record LearningRecord(string Scenario, Guid Room, string Classroom, bool Enabled,
+        bool Finished, int First, int Last, int? Score, List<ForecastResult> Forecasts);
+
+    private static async Task<IResult> LearningHistory(ClaimsPrincipal user, PlatformDbContext db,
+        HttpResponse response, CancellationToken ct)
+    {
+        response.Headers.CacheControl = "private, no-store";
+        var me = Actor(user);
+        await using var snapshot = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
+        var rooms = await db.Classrooms.Where(r =>
+            db.Enrollments.Any(e => e.ClassroomId == r.Id && e.UserId == me))
+            .Select(r => new { r.Id, r.Name }).ToDictionaryAsync(r => r.Id, r => r.Name, ct);
+        var history = new List<LearningRecord>();
+        if (rooms.Count == 0) return Results.Ok(history);
+        var ids = rooms.Keys.ToArray();
+        var rows = await db.Database.SqlQuery<LearningRow>($"""
+            SELECT a.room AS "Room", a.enabled AS "Enabled", a.finished AS "Finished",
+                   a.rules::text AS "RulesJson", v.meeting AS "Meeting", v.move AS "Move",
+                   v.forecast AS "Forecast", v.concern AS "Concern", v.purchases AS "Purchases"
+            FROM chairman_2007 a LEFT JOIN chairman_votes v ON v.room = a.room AND v.student = {me}
+            WHERE a.room = ANY({ids})
+            ORDER BY a.room, v.meeting
+            """).ToListAsync(ct);
+        foreach (var group in rows.GroupBy(row => row.Room))
+        {
+            var row = group.First();
+            var settings = new Settings(row.Enabled, row.Finished, "", row.RulesJson);
+            var rules = settings.Rules;
+            var scenario = rules.Build(settings.Live);
+            var ballots = new List<CreditCrisis.Ballot>();
+            var forecasts = new List<ForecastResult>();
+            var replay = scenario.Play(ballots);
+            // At most 14 meetings. Reuse the grading engine for each prefix
+            // so historical starts, purchase support and half-bp quotes agree.
+            foreach (var v in group)
+            {
+                if (v.Meeting is not int n) continue;
+                var previous = replay.State.TwiceLoan;
+                ballots.Add(new(n, v.Move!.Value, v.Forecast!.Value, v.Concern, v.Purchases));
+                replay = scenario.Play(ballots);
+                forecasts.Add(new(v.Forecast.Value, Math.Sign(replay.State.TwiceLoan - previous) + 1));
+            }
+            history.Add(new(scenario.Id, row.Room, rooms[row.Room], row.Enabled, row.Finished,
+                rules.First, rules.Last, replay.Score, forecasts));
+        }
+        return Results.Ok(history);
+    }
+
     public static void MapChairman(this WebApplication app)
     {
+        app.MapGet("/api/v1/chairman/progress", LearningHistory).RequireAuthorization(PlatformPolicies.Student);
+
         app.MapGet("/api/v1/chairman/profile", async (ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct) =>
         {
             var me = Actor(user);
