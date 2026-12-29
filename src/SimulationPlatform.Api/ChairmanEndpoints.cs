@@ -26,13 +26,13 @@ public static class ChairmanEndpoints
             """).ToListAsync(ct)).SingleOrDefault();
 
     private static CreditCrisis.Ballot ToBallot(Vote vote) =>
-        new(vote.Meeting, vote.Move, vote.Forecast, vote.Concern);
+        new(vote.Meeting, vote.Move, vote.Forecast, vote.Concern, vote.Purchases);
 
     private static Replay<CreditCrisis.Rates> ReplayVotes(IEnumerable<Vote> votes, Rules rules) =>
         rules.Build().Play(votes.OrderBy(v => v.Meeting).Select(ToBallot));
 
-    public sealed record Choice(int Meeting, int? Move, int? Forecast, int? Concern, Rules? Rules = null);
-    public sealed record Vote(Guid Student, int Meeting, int Move, int Forecast, int? Concern);
+    public sealed record Choice(int Meeting, int? Move, int? Forecast, int? Concern, Rules? Rules = null, bool? Purchases = null);
+    public sealed record Vote(Guid Student, int Meeting, int Move, int Forecast, int? Concern, bool? Purchases);
 
     private static Guid Actor(ClaimsPrincipal user) =>
         Guid.Parse((user.FindFirstValue(ClaimTypes.NameIdentifier) ?? user.FindFirstValue("sub"))!);
@@ -48,7 +48,7 @@ public static class ChairmanEndpoints
     private static Task<List<Vote>> Votes(PlatformDbContext db, Guid id, Guid? actor, CancellationToken ct) =>
         db.Database.SqlQuery<Vote>($"""
             SELECT student AS "Student", meeting AS "Meeting", move AS "Move",
-                   forecast AS "Forecast", concern AS "Concern"
+                   forecast AS "Forecast", concern AS "Concern", purchases AS "Purchases"
             FROM chairman_votes WHERE room = {id}
                 AND (CAST({actor} AS uuid) IS NULL OR student = {actor})
             ORDER BY student, meeting
@@ -170,14 +170,14 @@ public static class ChairmanEndpoints
         var rules = (await ReadSettings(db, id, ct))!.Rules;
         if ((choice.Rules ?? new Rules()) != rules) return Results.Conflict();
         var previous = await Votes(db, id, me, ct);
-        var entry = new Vote(me, choice.Meeting, move, forecast, choice.Concern);
+        var entry = new Vote(me, choice.Meeting, move, forecast, choice.Concern, choice.Purchases);
         if (!rules.Accepts(ToBallot(entry))) return Results.BadRequest();
         if (previous.Contains(entry)) return Results.Ok(entry);
         if (!rules.CanAppend(ReplayVotes(previous, rules), ToBallot(entry)))
             return Results.Conflict();
         await db.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO chairman_votes (room, student, meeting, move, forecast, concern)
-            VALUES ({id}, {me}, {entry.Meeting}, {entry.Move}, {entry.Forecast}, {entry.Concern})
+            INSERT INTO chairman_votes (room, student, meeting, move, forecast, concern, purchases)
+            VALUES ({id}, {me}, {entry.Meeting}, {entry.Move}, {entry.Forecast}, {entry.Concern}, {entry.Purchases})
             """, ct);
         await tx.CommitAsync(ct);
         return Results.Ok(entry);
