@@ -78,4 +78,29 @@ public class DecisionScenarioTests
         Assert.Equal(1, final.Score);
         Assert.Equal(450, final.State.Target);
     }
+
+    [Fact]
+    public void HistoricalDecisionsReachTheUpperBoundAndPurchasesDoNotStack()
+    {
+        int[] moves = [-50,-25,-25,-75,-50,-75,-25,0,-50,-50,-75,0,0,0];
+        var scenario = new CreditCrisis.Rules(1,14,31).Build();
+        var votes = moves.Select((move,i) => new CreditCrisis.Ballot(i+1,move,0,
+            i==0 ? null : 1, i>=11 ? true : null)).ToArray();
+        Assert.Null(scenario.Play(votes.Take(13)).Score);
+        var final = scenario.Play(votes);
+        Assert.Equal(25,final.State.Target);
+        Assert.Equal(750,final.State.TwiceLoan);
+        Assert.NotNull(final.Score);
+        Assert.Throws<ArgumentException>(() => scenario.Play(votes.Take(11).Append(votes[11] with { Move=-25 })));
+        Assert.Throws<ArgumentException>(() => scenario.Play(votes.Take(11).Append(votes[11] with { Purchases=null })));
+        Assert.Throws<ArgumentException>(() => scenario.Play([votes[0] with { Purchases=true }]));
+        Assert.False(new CreditCrisis.Rules(1,15).Valid());
+        for(int n=1;n<=14;n++)
+        {
+            var opening = new CreditCrisis.Rules(n,14,31).Build().Play([]).State;
+            var prior = scenario.Play(votes.Take(n-1)).State;
+            Assert.Equal(prior.Target,opening.Target);
+            Assert.Equal(prior.TwiceLoan,opening.TwiceLoan);
+        }
+    }
 }
