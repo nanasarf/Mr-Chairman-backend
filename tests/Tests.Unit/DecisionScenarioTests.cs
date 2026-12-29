@@ -52,4 +52,30 @@ public class DecisionScenarioTests
         Assert.Equal(8, result.State);
         Assert.Equal(62, result.Score);
     }
+
+    [Fact]
+    public void OctoberStartAppliesTemporaryShockAndLimitsMoves()
+    {
+        var rules = new CreditCrisis.Rules(2,3,6,2,50);
+        var scenario = rules.Build();
+        var hold = new CreditCrisis.Ballot(1,0,2,null);
+        Assert.Equal(475, scenario.Play([]).State.Target);
+        Assert.Equal(1500, scenario.Play([hold]).State.TwiceLoan);
+        var final = scenario.Play([hold,new(2,0,0,null)]);
+        Assert.Equal(1450, final.State.TwiceLoan);
+        Assert.Equal(2, final.Score);
+        Assert.Throws<ArgumentException>(() => scenario.Play([hold with { Move = 25 }]));
+        Assert.False((rules with { First=3 }).Valid());
+        Assert.False((rules with { Policy=0 }).Valid());
+        Assert.False((rules with { ShockBp=100 }).Valid());
+    }
+
+    [Fact]
+    public void SingleMeetingDoesNotRequireARevision()
+    {
+        var scenario = new CreditCrisis.Rules(3,3).Build();
+        var final = scenario.Play([new(1,0,2,null)]);
+        Assert.Equal(1, final.Score);
+        Assert.Equal(450, final.State.Target);
+    }
 }
