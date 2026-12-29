@@ -1,3 +1,4 @@
+using SimulationPlatform.Simulations.Economics;
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using SimulationPlatform.Identity.Authorization;
@@ -17,22 +18,12 @@ public static class ChairmanEndpoints
             FROM chairman_2007 WHERE room = {id}
             """).ToListAsync(ct)).SingleOrDefault();
 
-    // Twice the quote in basis points avoids rounding half of a quarter-point move.
-    private static int Score(IEnumerable<Vote> votes)
-    {
-        var target = 525;
-        var last = 1450;
-        var correct = 0;
-        foreach (var vote in votes.OrderBy(v => v.Meeting))
-        {
-            var next = target + vote.Move;
-            var quote = target + next + (vote.Meeting == 3 ? 500 : 450);
-            if (Math.Sign(quote - last) + 1 == vote.Forecast) correct++;
-            target = next;
-            last = quote;
-        }
-        return correct;
-    }
+    private static CreditCrisis.Ballot ToBallot(Vote vote) =>
+        new(vote.Meeting, vote.Move, vote.Forecast, vote.Concern);
+
+    private static Replay<CreditCrisis.Rates> ReplayVotes(IEnumerable<Vote> votes) =>
+        CreditCrisis.Scenario.Play(votes.OrderBy(v => v.Meeting).Select(ToBallot));
+
     public sealed record Choice(int Meeting, int? Move, int? Forecast, int? Concern);
     public sealed record Vote(Guid Student, int Meeting, int Move, int Forecast, int? Concern);
 
@@ -78,7 +69,7 @@ public static class ChairmanEndpoints
             return Results.Ok(new Profile(name));
         }).RequireAuthorization(PlatformPolicies.Student);
 
-        var group = app.MapGroup("/api/v1/chairman/2007").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/chairman/" + CreditCrisis.Scenario.Id).RequireAuthorization();
         group.MapGet("/teaching", async (ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct) =>
         {
             var me = Actor(user);
@@ -98,8 +89,8 @@ public static class ChairmanEndpoints
             if (!await Owns(db, id, Actor(user), ct)) return Results.NotFound();
             var settings = await ReadSettings(db, id, ct);
             var votes = await Votes(db, id, null, ct);
-            var scores = votes.GroupBy(v => v.Student).Where(g => g.Count() == 3)
-                .ToDictionary(g => g.Key, g => Score(g));
+            var scores = votes.GroupBy(v => v.Student).Where(g => g.Count() == CreditCrisis.Scenario.Count)
+                .ToDictionary(g => g.Key, g => ReplayVotes(g).Score);
             return Results.Ok(new { assigned = settings != null, enabled = settings?.Enabled ?? false,
                 finished = settings?.Finished ?? false, instructions = settings?.Instructions ?? "", votes, scores });
         }).RequireAuthorization(PlatformPolicies.Instructor);
@@ -140,7 +131,7 @@ public static class ChairmanEndpoints
             var votes = await Votes(db, id, me, ct);
             return Results.Ok(new { assigned = settings != null, enabled = settings?.Enabled ?? false,
                 finished = settings?.Finished ?? false, instructions = settings?.Instructions ?? "",
-                votes, score = votes.Count == 3 ? (int?)Score(votes) : null });
+                votes, score = ReplayVotes(votes).Score });
         }).RequireAuthorization(PlatformPolicies.Student);
 
         group.MapPost("/{id:guid}/votes", Submit).RequireAuthorization(PlatformPolicies.Student);
@@ -148,9 +139,8 @@ public static class ChairmanEndpoints
 
     private static async Task<IResult> Submit(Guid id, Choice choice, ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct)
     {
-        if (choice.Meeting is < 1 or > 3 || choice.Move is not (-50 or -25 or 0 or 25) ||
-            choice.Forecast is not (0 or 1 or 2) ||
-            (choice.Meeting == 1 ? choice.Concern != null : choice.Concern is not (0 or 1 or 2)))
+        if (choice.Move is not int move || choice.Forecast is not int forecast ||
+            !CreditCrisis.IsValid(choice.Meeting, move, forecast, choice.Concern))
             return Results.BadRequest();
 
         var me = Actor(user);
@@ -160,9 +150,9 @@ public static class ChairmanEndpoints
         var enabled = await db.Database.SqlQuery<bool>($"SELECT enabled FROM chairman_2007 WHERE room = {id} FOR UPDATE").ToListAsync(ct);
         if (!enabled.SingleOrDefault()) return Results.Forbid();
         var previous = await Votes(db, id, me, ct);
-        var entry = new Vote(me, choice.Meeting, choice.Move.Value, choice.Forecast.Value, choice.Concern);
+        var entry = new Vote(me, choice.Meeting, move, forecast, choice.Concern);
         if (previous.Contains(entry)) return Results.Ok(entry);
-        if (choice.Meeting != previous.Count + 1 || (choice.Meeting == 3 && previous[1].Concern != choice.Concern))
+        if (!CreditCrisis.CanAppend(ReplayVotes(previous), ToBallot(entry)))
             return Results.Conflict();
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO chairman_votes (room, student, meeting, move, forecast, concern)
