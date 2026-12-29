@@ -12,10 +12,20 @@ namespace SimulationPlatform.Api;
 public static class ChairmanEndpoints
 {
     public sealed record Assignment(bool Enabled, bool Finished = false, string? Instructions = null, Rules? Rules = null);
+    public sealed record Shock(int Meeting, int Bp, Rules Rules);
     public sealed record Profile(string DisplayName);
     public sealed record Settings(bool Enabled, bool Finished, string Instructions,
         [property: JsonIgnore] string RulesJson)
     {
+        public Dictionary<int,int> Live
+        {
+            get
+            {
+                using var doc = JsonDocument.Parse(RulesJson);
+                return doc.RootElement.TryGetProperty("Live", out var map)
+                    ? map.Deserialize<Dictionary<int,int>>() ?? new() : new();
+            }
+        }
         public Rules Rules => JsonSerializer.Deserialize<Rules>(RulesJson) ?? new();
     }
 
@@ -28,10 +38,10 @@ public static class ChairmanEndpoints
     private static CreditCrisis.Ballot ToBallot(Vote vote) =>
         new(vote.Meeting, vote.Move, vote.Forecast, vote.Concern, vote.Purchases);
 
-    private static Replay<CreditCrisis.Rates> ReplayVotes(IEnumerable<Vote> votes, Rules rules) =>
-        rules.Build().Play(votes.OrderBy(v => v.Meeting).Select(ToBallot));
+    private static Replay<CreditCrisis.Rates> ReplayVotes(IEnumerable<Vote> votes, Rules rules, Dictionary<int,int> live) =>
+        rules.Build(live).Play(votes.OrderBy(v => v.Meeting).Select(ToBallot));
 
-    public sealed record Choice(int Meeting, int? Move, int? Forecast, int? Concern, Rules? Rules = null, bool? Purchases = null);
+    public sealed record Choice(int Meeting, int? Move, int? Forecast, int? Concern, Rules? Rules = null, bool? Purchases = null, int LiveBp = 0);
     public sealed record Vote(Guid Student, int Meeting, int Move, int Forecast, int? Concern, bool? Purchases);
 
     private static Guid Actor(ClaimsPrincipal user) =>
@@ -97,11 +107,12 @@ public static class ChairmanEndpoints
             await using var snapshot = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
             var settings = await ReadSettings(db, id, ct);
             var rules = settings?.Rules ?? new Rules();
+            var live = settings?.Live ?? new Dictionary<int,int>();
             var votes = await Votes(db, id, null, ct);
             var scores = votes.GroupBy(v => v.Student).Where(g => g.Count() == rules.Last - rules.First + 1)
-                .ToDictionary(g => g.Key, g => ReplayVotes(g, rules).Score);
+                .ToDictionary(g => g.Key, g => ReplayVotes(g, rules, live).Score);
             return Results.Ok(new { rules, assigned = settings != null, enabled = settings?.Enabled ?? false,
-                finished = settings?.Finished ?? false, instructions = settings?.Instructions ?? "", votes, scores });
+                finished = settings?.Finished ?? false, instructions = settings?.Instructions ?? "", votes, scores, live });
         }).RequireAuthorization(PlatformPolicies.Instructor);
 
         group.MapPut("/{id:guid}/assignment", async (Guid id, Assignment assignment, ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct) =>
@@ -124,6 +135,7 @@ public static class ChairmanEndpoints
             var rules = assignment.Rules ?? current.Rules;
             if (rules != current.Rules)
             {
+                if (current.Live.Count > 0) return Results.Conflict();
                 var locked = await db.Database.SqlQuery<bool>($"""
                     SELECT EXISTS(SELECT 1 FROM chairman_votes WHERE room = {id})
                     """).ToListAsync(ct);
@@ -132,7 +144,7 @@ public static class ChairmanEndpoints
             var json = JsonSerializer.Serialize(rules);
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE chairman_2007 SET enabled = {assignment.Enabled}, finished = {assignment.Finished},
-                    instructions = {note ?? current.Instructions}, rules = CAST({json} AS jsonb)
+                    instructions = {note ?? current.Instructions}, rules = rules || CAST({json} AS jsonb)
                 WHERE room = {id}
                 """, ct);
             var saved = await ReadSettings(db, id, ct);
@@ -147,11 +159,40 @@ public static class ChairmanEndpoints
             await using var snapshot = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
             var settings = await ReadSettings(db, id, ct);
             var rules = settings?.Rules ?? new Rules();
+            var live = settings?.Live ?? new Dictionary<int,int>();
             var votes = await Votes(db, id, me, ct);
             return Results.Ok(new { rules, assigned = settings != null, enabled = settings?.Enabled ?? false,
                 finished = settings?.Finished ?? false, instructions = settings?.Instructions ?? "",
-                votes, score = ReplayVotes(votes, rules).Score });
+                live = live.Where(e => e.Key <= votes.Count + 1).ToDictionary(e => e.Key, e => e.Value),
+                votes, score = ReplayVotes(votes, rules, live).Score });
         }).RequireAuthorization(PlatformPolicies.Student);
+
+        group.MapPost("/{id:guid}/shocks", async (Guid id, Shock shock, ClaimsPrincipal user, PlatformDbContext db, CancellationToken ct) =>
+        {
+            if (!await Owns(db, id, Actor(user), ct)) return Results.NotFound();
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await db.Database.SqlQuery<bool>($"SELECT enabled FROM chairman_2007 WHERE room = {id} FOR UPDATE").ToListAsync(ct);
+            var current = await ReadSettings(db, id, ct);
+            if (current is not { Enabled: true, Finished: false } || current.Rules != shock.Rules)
+                return Results.Conflict();
+            var live = current.Live;
+            if (live.TryGetValue(shock.Meeting, out var saved))
+            {
+                if (saved != shock.Bp) return Results.Conflict();
+                return Results.Ok(shock);
+            }
+            var latest = await db.Database.SqlQuery<int>($"""
+                SELECT COALESCE(MAX(meeting),0)::int FROM chairman_votes WHERE room = {id}
+                """).ToListAsync(ct);
+            if (!current.Rules.CanShock(shock.Meeting, shock.Bp, latest.Single())) return Results.Conflict();
+            live.Add(shock.Meeting, shock.Bp);
+            var patch = JsonSerializer.Serialize(new { Live = live });
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE chairman_2007 SET rules = rules || CAST({patch} AS jsonb) WHERE room = {id}
+                """, ct);
+            await tx.CommitAsync(ct);
+            return Results.Ok(shock);
+        }).RequireAuthorization(PlatformPolicies.Instructor);
 
         group.MapPost("/{id:guid}/votes", Submit).RequireAuthorization(PlatformPolicies.Student);
     }
@@ -167,13 +208,16 @@ public static class ChairmanEndpoints
         // Serialize assignment closure and submissions. A repeated identical request is safe.
         var enabled = await db.Database.SqlQuery<bool>($"SELECT enabled FROM chairman_2007 WHERE room = {id} FOR UPDATE").ToListAsync(ct);
         if (!enabled.SingleOrDefault()) return Results.Forbid();
-        var rules = (await ReadSettings(db, id, ct))!.Rules;
+        var settings = (await ReadSettings(db, id, ct))!;
+        var rules = settings.Rules;
+        var live = settings.Live;
         if ((choice.Rules ?? new Rules()) != rules) return Results.Conflict();
         var previous = await Votes(db, id, me, ct);
         var entry = new Vote(me, choice.Meeting, move, forecast, choice.Concern, choice.Purchases);
         if (!rules.Accepts(ToBallot(entry))) return Results.BadRequest();
         if (previous.Contains(entry)) return Results.Ok(entry);
-        if (!rules.CanAppend(ReplayVotes(previous, rules), ToBallot(entry)))
+        if (choice.LiveBp != live.GetValueOrDefault(choice.Meeting)) return Results.Conflict();
+        if (!rules.CanAppend(ReplayVotes(previous, rules, live), ToBallot(entry)))
             return Results.Conflict();
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO chairman_votes (room, student, meeting, move, forecast, concern, purchases)
