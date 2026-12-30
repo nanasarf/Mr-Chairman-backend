@@ -26,6 +26,18 @@ public sealed class DatabaseReadinessHealthCheck(IServiceScopeFactory scopes) : 
             // Also detect missing tables despite a migration-history entry.
             await platform.DecisionSlots.AnyAsync(cancellationToken);
             await platform.DecisionSlotCorrections.AnyAsync(cancellationToken);
+            // Classroom SQL lives outside EF's mapped entities. Resolve the columns
+            // without reading student records, even when the classroom is empty.
+            await platform.Database.ExecuteSqlRawAsync("""
+                SELECT a.room, a.enabled, a.finished, a.instructions, a.rules,
+                       v.student, v.meeting, v.move, v.forecast, v.concern, v.purchases, v.submitted,
+                       p.revision, p.work, n.display_name
+                FROM chairman_2007 a
+                JOIN chairman_votes v ON v.room = a.room
+                LEFT JOIN chairman_practice p ON p.room = a.room AND p.student = v.student
+                LEFT JOIN chairman_names n ON n.student = v.student
+                LIMIT 0
+                """, cancellationToken);
             await identity.Users.AnyAsync(cancellationToken);
             var roles = await identity.Roles.Select(x => x.Name).ToListAsync(cancellationToken);
             return PlatformRoles.All.All(roles.Contains)
