@@ -26,6 +26,12 @@ public sealed class DatabaseReadinessTests
             Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
             Assert.Equal("Healthy", await client.GetStringAsync("/health"));
 
+            // Migration history can survive a missing classroom table.
+            await scope.Platform.Database.ExecuteSqlRawAsync("ALTER TABLE chairman_practice RENAME TO unavailable_practice");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/health/ready")).StatusCode);
+            await scope.Platform.Database.ExecuteSqlRawAsync("ALTER TABLE unavailable_practice RENAME TO chairman_practice");
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+
             var migrations = scope.Platform.Database.GetMigrations().ToArray();
             var slotIndex = Array.FindIndex(migrations, x => x.EndsWith("_DecisionSlotsAndCorrections"));
             await scope.Platform.GetService<IMigrator>().MigrateAsync(migrations[slotIndex - 1]);
