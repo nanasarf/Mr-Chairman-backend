@@ -61,6 +61,15 @@ builder.Services.AddSwaggerGen(options =>
 });
 var connectionString = builder.Configuration.GetConnectionString("Platform")
     ?? throw new InvalidOperationException("ConnectionStrings:Platform is required.");
+// A burst of votes and progress reads should wait for a pooled connection
+// instead of consuming every PostgreSQL slot. Both contexts share this pool.
+// Deployments can budget per replica with Maximum Pool Size in Platform.
+var pool = new Npgsql.NpgsqlConnectionStringBuilder(connectionString);
+if (pool.Pooling && !pool.ShouldSerialize("Maximum Pool Size"))
+{
+    pool.MaxPoolSize = Math.Max(32, pool.MinPoolSize);
+    connectionString = pool.ConnectionString;
+}
 var jwt = builder.Configuration.GetSection(JwtOptions.Section).Get<JwtOptions>()
     ?? throw new InvalidOperationException($"{JwtOptions.Section} configuration is required.");
 if (Encoding.UTF8.GetByteCount(jwt.SigningKey) < 32) throw new InvalidOperationException("JWT signing key must be at least 256 bits.");
